@@ -1,1 +1,340 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nossa Tela</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#313338;color:#eee;font-family:system-ui,sans-serif;height:100dvh}
+[hidden]{display:none!important}
+input,button{font:inherit;border:0;border-radius:6px;padding:10px 12px}
+input{background:#1e1f22;color:#eee;width:100%}
+button{background:#5865f2;color:#fff;cursor:pointer}
+button.cinza{background:#4e5058} button.vermelho{background:#da373c}
+.caixa{max-width:360px;margin:8vh auto;background:#2b2d31;padding:24px;border-radius:12px;display:flex;flex-direction:column;gap:10px}
+#app{display:grid;grid-template-columns:220px 1fr 200px;height:100%}
+aside{background:#2b2d31;padding:12px;overflow:auto;display:flex;flex-direction:column;gap:6px}
+main{display:flex;flex-direction:column;min-width:0;min-height:0;padding:12px;gap:8px}
+.pessoa{display:flex;align-items:center;gap:8px}
+.foto{width:32px;height:32px;border-radius:50%;background:#5865f2;object-fit:cover;display:grid;place-items:center;flex:none}
+.barra{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#telas{display:flex;gap:8px;flex-wrap:wrap;max-height:55%;overflow:auto}
+#telas figure{margin:0;flex:1 1 320px} #telas video{width:100%;background:#000;border-radius:8px}
+#msgs{flex:1;overflow:auto;min-height:80px}
+#msgs p{margin:6px 0;overflow-wrap:anywhere}
+@media(max-width:800px){#app{grid-template-columns:1fr;height:auto}main{height:85dvh}}
+</style>
+</head>
+<body>
 
+<form id="perfil" class="caixa" hidden>
+  <h2>Seu perfil</h2>
+  <input id="nome" placeholder="Nome" maxlength="30" required>
+  <input id="bio" placeholder="Sobre você" maxlength="150">
+  <label>Foto (até 2 MB)<input id="arquivo" type="file" accept="image/png,image/jpeg,image/webp,image/gif"></label>
+  <button>Salvar</button>
+</form>
+
+<div id="app" hidden>
+  <aside>
+    <div id="eu" class="pessoa"></div>
+    <button id="editar" class="cinza">Editar perfil</button>
+    <b>Grupos</b>
+    <div id="grupos" style="display:contents"></div>
+    <button id="novo">+ Criar grupo</button>
+    <button id="entrarConvite" class="cinza">Entrar com convite</button>
+  </aside>
+  <main>
+    <h3 id="titulo" style="margin:0">Crie ou escolha um grupo</h3>
+    <div id="controles" class="barra" hidden>
+      <button id="chamada">Entrar na chamada</button>
+      <button id="mic" class="cinza" hidden>Mutar</button>
+      <button id="tela" class="cinza" hidden>Compartilhar tela</button>
+      <button id="convite" class="cinza">Copiar convite</button>
+    </div>
+    <div id="telas"></div>
+    <div id="msgs"></div>
+    <form id="enviar" class="barra" hidden><input id="texto" maxlength="1000" placeholder="Mensagem" style="flex:1" autocomplete="off"><button>Enviar</button></form>
+  </main>
+  <aside><b>Membros</b><div id="membros" style="display:contents"></div></aside>
+</div>
+<div id="audios"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const sb = supabase.createClient('https://bnjhksckefebmswfltnm.supabase.co', 'sb_publishable_7nccUX0ROfu8wiJA8cPxzA_xhLX-dOV');
+const $ = id => document.getElementById(id);
+const el = (tag, texto, props = {}) => Object.assign(document.createElement(tag), { textContent: texto ?? '' }, props);
+const mostrar = id => ['perfil', 'app'].forEach(x => $(x).hidden = x !== id);
+const falhou = r => { if (r.error) alert(r.error.message); return r.error; };
+
+let uid, meu, grupo, canal;
+let perfis = new Map(), online = {};
+let chamada = null;           // id desta participação na chamada
+let mic = null, tela = null;
+const pares = new Map();      // id remoto -> conexão
+
+function avatar(p) {
+  return p?.foto_url ? el('img', '', { className: 'foto', src: p.foto_url, alt: '' })
+                     : el('span', (p?.nome || '?')[0].toUpperCase(), { className: 'foto' });
+}
+
+/* ---------- conta e perfil ---------- */
+async function iniciar() {
+  const { data } = await sb.auth.getSession();
+  let sessao = data.session;
+  if (!sessao) {
+    location.replace('login.html');
+    return;
+  }
+  uid = sessao.user.id;
+  const r = await sb.from('perfis').select().eq('id', uid).maybeSingle();
+  if (falhou(r)) return;
+  meu = r.data;
+  if (!meu) return mostrar('perfil');
+  mostrar('app');
+  $('eu').replaceChildren(avatar(meu), el('b', meu.nome, { title: meu.bio }));
+  const convite = new URLSearchParams(location.search).get('convite');
+  let abrir;
+  if (convite) {
+    const j = await sb.rpc('entrar_grupo', { p_codigo: convite });
+    if (!falhou(j)) abrir = j.data;
+    history.replaceState(null, '', location.pathname);
+  }
+  listarGrupos(abrir);
+}
+
+$('editar').onclick = () => { $('nome').value = meu.nome; $('bio').value = meu.bio; mostrar('perfil'); };
+$('perfil').onsubmit = async e => {
+  e.preventDefault();
+  const dados = { id: uid, nome: $('nome').value.trim(), bio: $('bio').value.trim() };
+  if (!dados.nome) return;
+  const f = $('arquivo').files[0];
+  if (f) {
+    const caminho = `${uid}/${Date.now()}`;
+    if (falhou(await sb.storage.from('fotos').upload(caminho, f, { contentType: f.type }))) return;
+    dados.foto_url = sb.storage.from('fotos').getPublicUrl(caminho).data.publicUrl;
+  }
+  if (!falhou(await sb.from('perfis').upsert(dados))) iniciar();
+};
+
+/* ---------- grupos e chat ---------- */
+async function listarGrupos(abrir) {
+  const r = await sb.from('grupos').select().order('nome');
+  if (falhou(r)) return;
+  $('grupos').replaceChildren(...r.data.map(g => el('button', g.nome, { className: 'cinza', onclick: () => abrirGrupo(g) })));
+  const g = r.data.find(x => x.id === abrir);
+  if (g) abrirGrupo(g);
+}
+$('novo').onclick = async () => {
+  const nome = prompt('Nome do grupo:')?.trim();
+  if (!nome) return;
+  const r = await sb.rpc('criar_grupo', { p_nome: nome });
+  if (!falhou(r)) listarGrupos(r.data);
+};
+$('entrarConvite').onclick = async () => {
+  const codigo = prompt('Cole o código ou o link do convite:')?.trim();
+  if (!codigo) return;
+  const r = await sb.rpc('entrar_grupo', { p_codigo: codigo.split('convite=').pop() });
+  if (!falhou(r)) listarGrupos(r.data);
+};
+$('convite').onclick = async () => {
+  const link = `${location.origin}${location.pathname}?convite=${grupo.codigo}`;
+  try { await navigator.clipboard.writeText(link); alert('Convite copiado!'); }
+  catch { prompt('Copie o convite:', link); }
+};
+
+let abertura = 0;
+async function abrirGrupo(g) {
+  const vez = ++abertura;
+  sairChamada();
+  if (canal) await sb.removeChannel(canal);
+  if (vez !== abertura) return;
+  grupo = g; online = {};
+  $('titulo').textContent = g.nome;
+  $('controles').hidden = $('enviar').hidden = false;
+  $('chamada').disabled = true;
+  $('msgs').replaceChildren(); $('membros').replaceChildren();
+  await sb.realtime.setAuth();
+  if (vez !== abertura) return;
+  canal = sb.channel('grupo:' + g.id, { config: { private: true, presence: { key: crypto.randomUUID() } } })
+    .on('presence', { event: 'sync' }, sincronizar)
+    .on('broadcast', { event: 'sinal' }, ({ payload }) => receberSinal(payload))
+    .on('broadcast', { event: 'msg' }, carregarMsgs)
+    .subscribe(async status => {
+      if (status === 'SUBSCRIBED') { $('chamada').disabled = false; await anunciar(); carregarMsgs(); carregarMembros(); }
+    });
+}
+
+async function carregarMembros() {
+  const g = grupo.id;
+  const r = await sb.from('membros').select('perfis(*)').eq('grupo_id', g);
+  if (falhou(r) || g !== grupo.id) return;
+  perfis = new Map(r.data.map(m => [m.perfis.id, m.perfis]));
+  desenharMembros();
+}
+function desenharMembros() {
+  const estados = Object.values(online).map(m => m.at(-1));
+  $('membros').replaceChildren(...[...perfis.values()].map(p => {
+    const meus = estados.filter(s => s.uid === p.id);
+    const icone = meus.some(s => s.tela) ? ' 🖥️' : meus.some(s => s.call) ? ' 🔊' : meus.length ? ' 🟢' : ' ⚪';
+    const linha = el('div', '', { className: 'pessoa', title: p.bio });
+    linha.append(avatar(p), el('span', p.nome + icone));
+    return linha;
+  }));
+}
+
+async function carregarMsgs() {
+  const g = grupo.id;
+  const r = await sb.from('mensagens').select('texto, perfis(nome)').eq('grupo_id', g).order('id', { ascending: false }).limit(100);
+  if (falhou(r) || g !== grupo.id) return;
+  $('msgs').replaceChildren(...r.data.reverse().map(m => {
+    const p = el('p'); p.append(el('b', (m.perfis?.nome || 'Ex-membro') + ': '), m.texto); return p;
+  }));
+  $('msgs').scrollTop = $('msgs').scrollHeight;
+}
+$('enviar').onsubmit = async e => {
+  e.preventDefault();
+  const texto = $('texto').value.trim();
+  if (!texto) return;
+  if (falhou(await sb.from('mensagens').insert({ grupo_id: grupo.id, texto }))) return;
+  $('texto').value = '';
+  canal.send({ type: 'broadcast', event: 'msg', payload: {} });
+  carregarMsgs();
+};
+
+/* ---------- chamada e tela (WebRTC) ---------- */
+const anunciar = () => canal?.track({ uid, call: chamada, tela: !!tela });
+
+function sincronizar() {
+  online = canal.presenceState();
+  const estados = Object.values(online).map(m => m.at(-1));
+  if (estados.some(s => !perfis.has(s.uid))) carregarMembros(); else desenharMembros();
+  if (!chamada) return;
+  const ativos = new Set(estados.map(s => s.call).filter(c => c && c !== chamada));
+  ativos.forEach(id => criarPar(id).visto = true);
+  pares.forEach((par, id) => { if (par.visto && !ativos.has(id)) fecharPar(id); });
+}
+
+const sinal = (para, dados) => canal.send({ type: 'broadcast', event: 'sinal', payload: { de: chamada, para, ...dados } });
+
+function criarPar(id) {
+  if (pares.has(id)) return pares.get(id);
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const par = { pc, oferecendo: false, ignorar: false, educado: chamada > id, fila: Promise.resolve(), midias: [], envios: [] };
+  pares.set(id, par);
+  pc.onicecandidate = e => e.candidate && sinal(id, { candidato: e.candidate });
+  pc.onnegotiationneeded = async () => {
+    try { par.oferecendo = true; await pc.setLocalDescription(); sinal(id, { descricao: pc.localDescription }); }
+    catch (err) { console.error(err); }
+    finally { par.oferecendo = false; }
+  };
+  pc.ontrack = ({ track, streams: [stream] }) => {
+    const video = track.kind === 'video';
+    const midia = el(video ? 'video' : 'audio', '', { autoplay: true, playsInline: true, controls: video, muted: video });
+    midia.srcObject = new MediaStream([track]);
+    const caixa = video ? el('figure') : midia;
+    if (video) {
+      const s = Object.values(online).map(m => m.at(-1)).find(x => x.call === id);
+      caixa.append(midia, el('figcaption', 'Tela de ' + (perfis.get(s?.uid)?.nome || 'amigo')));
+    }
+    $(video ? 'telas' : 'audios').append(caixa);
+    par.midias.push(caixa);
+    stream.addEventListener('removetrack', e => { if (e.track === track) caixa.remove(); });
+  };
+  pc.createDataChannel('base');   // garante a conexão mesmo sem microfone
+  if (mic) pc.addTrack(mic.getTracks()[0], mic);
+  if (tela) par.envios = tela.getTracks().map(t => pc.addTrack(t, tela));
+  return par;
+}
+
+function receberSinal({ de, para, descricao, candidato }) {
+  if (!chamada || para !== chamada) return;
+  const par = criarPar(de), { pc } = par;
+  par.fila = par.fila.then(async () => {
+    if (descricao) {
+      const colisao = descricao.type === 'offer' && (par.oferecendo || pc.signalingState !== 'stable');
+      par.ignorar = !par.educado && colisao;
+      if (par.ignorar) return;
+      await pc.setRemoteDescription(descricao);
+      if (descricao.type === 'offer') { await pc.setLocalDescription(); sinal(de, { descricao: pc.localDescription }); }
+    } else if (candidato) {
+      try { await pc.addIceCandidate(candidato); } catch (err) { if (!par.ignorar) throw err; }
+    }
+  }).catch(console.error);
+}
+
+function fecharPar(id) {
+  const par = pares.get(id);
+  par.pc.close();
+  par.midias.forEach(m => m.remove());
+  pares.delete(id);
+}
+
+function pararTela() {
+  if (!tela) return;
+  tela.getTracks().forEach(t => t.stop());
+  tela = null;
+  pares.forEach(par => { par.envios.forEach(s => par.pc.removeTrack(s)); par.envios = []; });
+  $('telas').querySelector('.minha')?.remove();
+  $('tela').textContent = 'Compartilhar tela';
+}
+
+function sairChamada() {
+  pararTela();
+  [...pares.keys()].forEach(fecharPar);
+  mic?.getTracks().forEach(t => t.stop());
+  mic = chamada = null;
+  $('chamada').textContent = 'Entrar na chamada';
+  $('chamada').className = '';
+  $('mic').hidden = $('tela').hidden = true;
+}
+
+$('chamada').onclick = async () => {
+  if (chamada) { sairChamada(); anunciar(); return; }
+  const vez = abertura;
+  $('chamada').disabled = true;
+  let audio = null;
+  try { audio = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+  catch { alert('Sem microfone: você vai entrar só para ouvir e assistir.'); }
+  $('chamada').disabled = false;
+  if (vez !== abertura) { audio?.getTracks().forEach(t => t.stop()); return; }
+  mic = audio;
+  chamada = crypto.randomUUID();
+  $('chamada').textContent = 'Sair da chamada';
+  $('chamada').className = 'vermelho';
+  $('mic').hidden = !mic; $('mic').textContent = 'Mutar';
+  $('tela').hidden = !navigator.mediaDevices.getDisplayMedia;
+  await anunciar();
+  sincronizar();
+};
+
+$('mic').onclick = () => {
+  const t = mic.getTracks()[0];
+  t.enabled = !t.enabled;
+  $('mic').textContent = t.enabled ? 'Mutar' : 'Desmutar';
+};
+
+$('tela').onclick = async () => {
+  if (tela) { pararTela(); anunciar(); return; }
+  const sessao = chamada;
+  let s;
+  try { s = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true }); } catch { return; }
+  if (sessao !== chamada || tela) { s.getTracks().forEach(t => t.stop()); return; }
+  tela = s;
+  pares.forEach(par => par.envios = s.getTracks().map(t => par.pc.addTrack(t, s)));
+  const caixa = el('figure', '', { className: 'minha' });
+  const v = el('video', '', { autoplay: true, muted: true, playsInline: true });
+  v.srcObject = s;
+  caixa.append(v, el('figcaption', 'Sua tela'));
+  $('telas').append(caixa);
+  s.getVideoTracks()[0].onended = () => { pararTela(); anunciar(); };
+  $('tela').textContent = 'Parar de compartilhar';
+  anunciar();
+};
+
+iniciar();
+</script>
+</body>
+</html>
